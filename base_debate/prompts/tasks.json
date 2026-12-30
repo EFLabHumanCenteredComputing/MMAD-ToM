@@ -1,0 +1,30 @@
+{
+ "gsm8k": {
+  "label": "GSM8K",
+  "prompt_dir": "gsm8k",
+  "task_noun": "grade-school math word problem",
+  "final_line": "FINAL: {\"answer\": \"<number only>\", \"confidence\": <integer 0-100>}",
+  "answer_rules": "In FINAL, \"answer\" is the final number only: no units, no \"$\", no commas, no words (e.g. \"18\" or \"2.5\"). \"confidence\" is an integer from 0 to 100. FINAL must be the last line of your response."
+ },
+ "csqa": {
+  "label": "CommonsenseQA",
+  "prompt_dir": "commonsenseqa",
+  "task_noun": "commonsense multiple-choice question",
+  "final_line": "FINAL: {\"answer\": \"<one letter A-E>\", \"confidence\": <integer 0-100>}",
+  "answer_rules": "In FINAL, \"answer\" is the letter of the single best choice only (A, B, C, D or E): no option text, no explanation. \"confidence\" is an integer from 0 to 100. FINAL must be the last line of your response."
+ },
+ "cs1qa": {
+  "label": "CS1QA",
+  "prompt_dir": "cs1qa",
+  "task_noun": "programming question about a given piece of code",
+  "final_line": "FINAL: {\"answer\": \"<concise, self-contained answer>\", \"confidence\": <integer 0-100>}",
+  "answer_rules": "In FINAL, \"answer\" is your concise, self-contained answer to the question as one JSON string on a single line (escape any double quotes inside it). \"confidence\" is an integer from 0 to 100. FINAL must be the last line of your response."
+ },
+ "mmlupro": {
+  "label": "MMLU-Pro",
+  "prompt_dir": "mmlupro",
+  "task_noun": "multiple-choice question from a professional or academic domain",
+  "final_line": "FINAL: {\"answer\": \"<one letter A-J>\", \"confidence\": <integer 0-100>}",
+  "answer_rules": "In FINAL, \"answer\" is the letter of the single best option only (one of the listed letters A to J): no option text, no explanation. \"confidence\" is an integer from 0 to 100. FINAL must be the last line of your response."
+ }
+}

@@ -1,0 +1,8 @@
+
+
+<Your Previous Answer>
+This is your own answer from the previous round. Reflect on it and solve the question again using the instructions above.
+
+Reasoning: {{previous_reasoning}}
+
+Final answer: {{previous_final_answer}}

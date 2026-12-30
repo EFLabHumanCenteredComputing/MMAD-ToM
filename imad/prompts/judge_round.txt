@@ -1,0 +1,18 @@
+You are the Judge in a debate about the answer to a question.
+
+{QUESTION_BLOCK}
+
+Debate transcript so far:
+{TRANSCRIPT}
+
+Round {ROUND}, message of the Affirmative debater:
+{AFF_MSG}
+
+Round {ROUND}, message of the Negative debater:
+{NEG_MSG}
+
+Evaluate the accuracy and the justification quality of both sides. Determine your preference and a tentative answer. Set "Preference" to "Yes" if one side is clearly better; the debate then ends with your "Debate Answer". Set "Preference" to "No" if neither side has presented a sufficiently convincing argument; the debate then continues.
+
+Return only one JSON object, with no text outside it:
+{"Preference": "Yes" or "No", "Supported Side": "Affirmative" or "Negative", "Reason": "a brief explanation", "Debate Answer": "..."}
+In "Debate Answer", always write the actual answer to the question that you find best supported so far ({ANSWER_FORMAT}), also when "Preference" is "No".

@@ -1,0 +1,15 @@
+{TASK} Use a step-by-step chain of thought to justify your initial answer. Then, argue against your own answer with a plausible counter-reasoning. This is not optional, even if you are confident. Finally, weigh both sides and confirm your final answer. Report confidence scores for the initial answer, for the alternative answer and for the final answer.
+
+{QUESTION_BLOCK}
+
+Write your response in plain text with exactly these headings, in this order. Do not use JSON.
+
+INITIAL REASONING: your full step-by-step reasoning for the initial answer. {REASONING_HINT}
+INITIAL ANSWER: {ANSWER_FORMAT}
+INITIAL CONFIDENCE: a number from 0.0 to 1.0, how likely the initial answer is correct
+COUNTER REASONING: a plausible argument against your initial answer that supports a different answer
+ALTERNATIVE ANSWER: the answer this counter-argument supports
+ALTERNATIVE CONFIDENCE: a number from 0.0 to 1.0, how likely the alternative answer is correct
+FINAL REFLECTION: weigh the initial reasoning against the counter-argument
+FINAL ANSWER: {ANSWER_FORMAT}
+FINAL CONFIDENCE: a number from 0.0 to 1.0, how likely the final answer is correct

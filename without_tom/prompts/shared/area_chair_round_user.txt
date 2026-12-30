@@ -1,0 +1,23 @@
+This is round {round_num} of a {task_noun} debate.
+
+Question ID: {qid}
+Question: {question}
+
+=== Your Previous Answer ===
+Answer: {own_answer}
+Reasoning: {own_reasoning}
+Confidence: {own_confidence}
+
+=== Area Chair Guidance ===
+{feedback}
+
+Now read the area chair's guidance and return your (possibly revised) answer in exactly this format:
+
+CHECK: <if the area chair points out an error, redo that part yourself from the question and say whether your check confirms the error; otherwise write "No error reported.">
+
+SOLUTION:
+<your complete solution for your final answer>
+
+{final_line}
+
+{answer_rules}

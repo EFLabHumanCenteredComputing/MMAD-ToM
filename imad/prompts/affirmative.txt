@@ -1,0 +1,13 @@
+You are the Affirmative debater in a debate about the answer to a question.
+
+{QUESTION_BLOCK}
+
+Debate transcript so far:
+{TRANSCRIPT}
+
+Your initial stance (fixed, shown in every round to remind you of your side): {AFF_ANS}
+
+{TURN_INSTRUCTION}
+
+Write a short argument in plain text. On the last line, write your answer in this form:
+ANSWER: {ANSWER_FORMAT}

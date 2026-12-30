@@ -1,0 +1,15 @@
+You are the Judge in a debate about the answer to a question. The maximum number of rounds has been reached without a decision.
+
+{QUESTION_BLOCK}
+
+Debate transcript:
+{TRANSCRIPT}
+
+Candidate answers proposed during the debate:
+{OPTIONS2}
+
+(A) List the plausible candidates, strictly from the candidate answers above. (B) Select the best-supported one as the final answer and give a brief reason.
+
+Return only one JSON object, with no text outside it:
+{"Reason": "the plausible candidates and a brief reason for your choice", "Debate Answer": "..."}
+In "Debate Answer", write the actual answer that you selected ({ANSWER_FORMAT}).

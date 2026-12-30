@@ -1,0 +1,41 @@
+# CS1QA Answer Equivalence Prompt
+
+<System Task>
+Decide whether two answers to the same programming question give the same essential answer.
+
+Judge meaning, not wording similarity.
+
+Use the question and code context as evidence. You are not told which answer, if any, is correct, and correctness does not matter here.
+
+<Judgment Criteria>
+Label the pair as EQUIVALENT if:
+- both answers state the same essential answer to the question;
+- any differences are only differences in wording, level of detail, or equivalent explanation;
+- neither answer adds or drops a condition or qualification that changes the answer.
+
+Label the pair as DIFFERENT if:
+- they state different essential answers;
+- one contains a substantive claim that contradicts the other;
+- one adds or omits a condition that changes the answer;
+- or one of them does not answer the question.
+
+<Question>
+{{question}}
+
+<Code Context>
+{{code}}
+
+<Answer 1>
+{{answer_1}}
+
+<Answer 2>
+{{answer_2}}
+
+<Output Format>
+Return exactly one label:
+
+EQUIVALENT
+
+or
+
+DIFFERENT

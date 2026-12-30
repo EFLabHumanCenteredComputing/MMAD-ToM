@@ -1,0 +1,12 @@
+__pycache__/
+.pytest_cache/
+venv/
+runs/
+outputs/
+outputs_pilot/
+personas/
+classifier/
+results/
+slurm-*.out
+.last_job
+config/cluster.env

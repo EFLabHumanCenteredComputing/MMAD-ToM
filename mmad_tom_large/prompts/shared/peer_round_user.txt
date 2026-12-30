@@ -1,0 +1,30 @@
+This is round {round_num} of a {task_noun} debate.
+
+Question ID: {qid}
+Question: {question}
+
+=== Your Previous Answer ===
+Answer: {own_answer}
+Reasoning: {own_reasoning}
+Confidence: {own_confidence}
+
+=== Peer Agents' Answers from the Previous Round ===
+{peer_block}
+{r3_note}Theory-of-Mind Analysis — work through these steps before answering:
+1. Restate your own prior answer and reasoning in one sentence.
+2. For each peer, model WHY they reached their answer — infer the belief or inference process behind it from their stated reasoning, not just what they answered.
+3. For each peer, state what they assume and where their reasoning may fail.
+4. Note each peer's stated confidence separately from their reasoning. Confidence is not evidence about the problem and is not a substitute for reasoning.
+5. Judge whether any peer's reasoning identifies a real, concrete flaw in your own reasoning, or is simply a different answer with no stronger justification than yours.
+6. Draft a candidate answer.
+
+Now work through the Theory-of-Mind Analysis steps and return your (possibly revised) answer in exactly this format:
+
+ANALYSIS: <steps 1-5>
+
+SOLUTION:
+<step 6: your complete step-by-step solution that leads to your final answer; not only the answer>
+
+{final_line}
+
+{answer_rules}

@@ -1,0 +1,6 @@
+# Pipeline client, scoring and analysis (Python >= 3.10). Versions used in the experiments.
+requests==2.34.2
+numpy==2.2.6
+matplotlib==3.10.9
+# Model serving on the GPU nodes (install separately where the models run):
+# vllm==0.31.0

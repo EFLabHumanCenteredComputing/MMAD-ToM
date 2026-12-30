@@ -1,0 +1,28 @@
+This is round {round_num} of a {task_noun} debate. You give guidance to each of the three reviewers.
+
+Question: {question}
+
+=== Your Solution ===
+{ac_solution}
+
+{ac_status}
+
+=== Reviewers' Answers from the Previous Round ===
+{reviewer_block}
+{previous_guidance}For each reviewer, write guidance: compare the reviewer's reasoning with your solution. If its answer differs from yours, identify the first step where its reasoning goes wrong and explain the error in 2-3 sentences. If its answer agrees with yours, point out any step that is weak or unsupported, or write that you found no error.
+
+Rules:
+- Do not state the final answer: no answer value, option letter, or option text, neither yours nor any other.
+- Write each reviewer's guidance about that reviewer's own reasoning only.
+- A majority or a higher stated confidence is not evidence; judge the reasoning.
+
+Return exactly this format:
+
+REVIEWER 1
+GUIDANCE: <your guidance>
+
+REVIEWER 2
+GUIDANCE: <your guidance>
+
+REVIEWER 3
+GUIDANCE: <your guidance>

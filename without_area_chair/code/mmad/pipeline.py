@@ -1,0 +1,408 @@
+"""MMAD-ToM without the area chair, shared by every benchmark. Entry points: code/<benchmark>/run.py.
+
+Ablation of MMAD-ToM (../mmad_tom): no area-chair solves, no guidance and no area-chair rounds. All five rounds are
+peer rounds with Theory of Mind (PeerToM). Decoding, seeds, peer order and scoring are those of MMAD-ToM.
+
+With --reuse-s0 the reviewers' Phase 0 (S0) is copied from a finished MMAD-ToM run (../mmad_tom) instead of generated:
+prompt, seed and decoding of S0 are identical, so the conditions are compared from the same R0 answers.
+
+    S0    reviewers   R0, Phase 0: independent solve (the benchmark's single-agent prompt)
+    S1    reviewers   R1, peer round with PeerToM, the peers' S0
+    S2    reviewers   R2, peer round with PeerToM, the peers' S1
+    S3    reviewers   R3, peer round with PeerToM, the peers' S2
+    S4    reviewers   R4, peer round with PeerToM, the peers' S3
+    S5    reviewers   R5, peer round with PeerToM, the peers' S4
+    then scoring      every reviewer state (exact match, or the judge for CS1QA)
+
+Stages run synchronously: a stage finishes for every question (and every reviewer) before the next one starts, and a
+unit reads only states saved by earlier stages. One JSON record per question is the checkpoint: running the same
+command again runs only what is missing. The gold answer is used only in scoring.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Callable, Dict, List, Optional
+
+from mmad import VERSION
+from mmad import parsing as PA
+from mmad.client import ChatClient, request_seed
+from mmad.prompts import PROMPTS_DIR, Prompts, to_messages
+
+REPO = Path(__file__).resolve().parents[2]
+CODE = REPO / "code"
+AGENTS = ["M", "P", "Q"]   # the three reviewers
+MODELS = {"M": "mistralai/Mistral-7B-Instruct-v0.3", "P": "microsoft/Phi-4-mini-instruct",
+          "Q": "Qwen/Qwen2.5-7B-Instruct", "judge": "Qwen/Qwen3.5-9B"}           # no area chair
+ROLES = AGENTS + ["judge"]
+# Decoding
+REVIEWER_GEN = {"temperature": 0.3, "top_p": 0.9, "max_tokens": 2048}
+_NO_THINKING = {"chat_template_kwargs": {"enable_thinking": False}}            # Qwen3.5 judge
+JUDGE_LABEL_GEN = {"temperature": 0.0, "top_p": 1.0, "max_tokens": 32, "extra_body": _NO_THINKING}
+STAGES = ["S0", "S1", "S2", "S3", "S4", "S5"]
+PEER_STAGES = ("S1", "S2", "S3", "S4", "S5")
+_SAVE_LOCK = threading.Lock()
+
+
+# --------------------------------------------------------------------------- records
+
+def record_path(out_dir: Path, qid: str) -> Path:
+    """The file that holds the record of one question."""
+    return out_dir / "records" / f"{qid}.json"
+
+
+def load_or_init(ctx, item: Dict) -> Dict:
+    """Load the saved record of a question, or start an empty one."""
+    p = record_path(ctx.args.out_dir, item["id"])
+    if p.exists():
+        rec = json.loads(p.read_text(encoding="utf-8"))
+        if rec.get("version") != VERSION or rec.get("seed") != ctx.args.seed or rec.get("task") != ctx.task.NAME:
+            raise SystemExit(f"{p} was produced by another version, seed or task; use a new --out-dir")
+        return rec
+    return {"qid": item["id"], "index": item["index"], "task": ctx.task.NAME, "source_id": item.get("source_id"),
+            "question": item["question"], "gold": item["gold"], "version": VERSION, "seed": ctx.args.seed,
+            "models": dict(MODELS), "stages": {s: {} for s in STAGES}, "peer_views": {s: {} for s in PEER_STAGES},
+            "errors": [], "complete": False}
+
+
+def save(out_dir: Path, rec: Dict) -> None:
+    """Save one record."""
+    # atomic write (temporary file + rename): an interrupted job never leaves a half-written record
+    p = record_path(out_dir, rec["qid"])
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with _SAVE_LOCK:
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.replace(p)
+
+
+def set_path(rec: Dict, path: tuple, value) -> None:
+    """Set a value inside a nested dictionary, creating the levels on the way."""
+    d = rec
+    for k in path[:-1]:
+        d = d.setdefault(k, {})
+    d[path[-1]] = value
+
+
+# --------------------------------------------------------------------------- model calls
+
+def log_prompt(ctx, rec, stage: str, who: str, messages: List[Dict]) -> None:
+    """--log-prompts: keep the exact messages of every call (for checking a run by hand)."""
+    if ctx.args.log_prompts:
+        d = ctx.args.out_dir / "prompt_log"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / f"{rec['qid']}__{stage}__{who}.json").write_text(json.dumps(messages, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def call(ctx, rec, role: str, stage: str, who: str, system: str, user: str, gen: Dict, attempt=0) -> Dict:
+    """One model call with the sampling seed of this question, stage, role and attempt."""
+    msgs = to_messages(MODELS[role], system, user)
+    log_prompt(ctx, rec, stage, who, msgs)
+    return ctx.clients[role].complete(msgs, gen["max_tokens"], gen["temperature"], gen["top_p"],
+                                      request_seed(rec["seed"], rec["qid"], stage, who, attempt), gen.get("extra_body"),
+                                      gen.get("stop"))
+
+
+def check_answer(ctx, item, state: Dict) -> Dict:
+    """A task may require more of an answer than its extractor checks (MMLU-Pro: a letter of an option the question
+    has). An answer that fails is recorded as no answer, with the reason; it is never replaced by a guess."""
+    valid = getattr(ctx.task, "valid_answer", None)
+    if valid and state["answer"] is not None and not valid(item, state["answer"]):
+        state["extraction"] = dict(state["extraction"], rejected_answer=state["answer"], failure_reason="not_an_option")
+        state["answer"], state["parse_status"] = None, "failed"
+    return state
+
+
+def reviewer_call(ctx, rec, item, stage: str, agent: str, system: str, user: str, parse: Callable,
+                  stop: Optional[List[str]] = None) -> Dict:
+    """One reviewer output. The answer is extracted at run time from the slot the model declared;
+    that answer is the one shown in later prompts and the one scored. S1-S5: an output without an answer is re-sampled once
+    (--format-retries); S0 never is (as in the single-agent baseline). `stop`: S0 only (section_stops)."""
+    retries = 0 if stage == "S0" else ctx.args.format_retries
+    gen = dict(REVIEWER_GEN, stop=stop) if stop else REVIEWER_GEN
+    failed = []
+    for attempt in range(1 + retries):
+        out = call(ctx, rec, agent, stage, agent, system, user, gen, attempt)
+        state = check_answer(ctx, item, parse(ctx.X, out["text"], out.get("finish_reason")))
+        state.update(finish_reason=out.get("finish_reason"), stop_reason=out.get("stop_reason"), usage=out.get("usage"))
+        if state["answer"] is not None or attempt == retries:
+            state.update(format_retries=attempt, failed_attempts=failed)
+            return state
+        failed.append({"raw": out["text"], "finish_reason": out.get("finish_reason"), "extraction": state["extraction"]})
+
+
+# --------------------------------------------------------------------------- stage units
+# A unit only READS the record and returns [(path, value), ...]; the main thread applies the updates and saves,
+# so concurrent units never modify a record while it is being written.
+
+def _have(rec, stage):
+    """True if all three reviewers have finished this stage."""
+    return all(a in rec["stages"][stage] for a in AGENTS)
+
+
+def unit_s0(ctx, rec, agent, item):
+    """S0: one reviewer solves the question alone."""
+    s, u = ctx.P.s0(item)
+    return [(("stages", "S0", agent), reviewer_call(ctx, rec, item, "S0", agent, s, u, PA.parse_single_agent, ctx.P.s0_stop))]
+
+
+def _unit_peer(stage: str, prev: str, round_num: int):
+    """The unit of a peer round: one reviewer reads its own and the peers' previous states."""
+    def unit(ctx, rec, agent, item):
+        view = ctx.P.peer_view(agent, rec["stages"][prev], rec["seed"], rec["qid"], stage)
+        s, u = ctx.P.peer_round(item, rec["stages"][prev][agent], view, round_num)
+        return [(("peer_views", stage, agent), [[label, key] for label, key, _ in view]),
+                (("stages", stage, agent), reviewer_call(ctx, rec, item, stage, agent, s, u, PA.parse_round))]
+    return unit
+
+
+# (name, unit, per-question stage?, ready(rec), done(rec, agent)); ready() is the stage barrier.
+PIPELINE = [
+    ("S0", unit_s0, False, lambda r: True, lambda r, a: a in r["stages"]["S0"]),
+    ("S1", _unit_peer("S1", "S0", 1), False, lambda r: _have(r, "S0"), lambda r, a: a in r["stages"]["S1"]),
+    ("S2", _unit_peer("S2", "S1", 2), False, lambda r: _have(r, "S1"), lambda r, a: a in r["stages"]["S2"]),
+    ("S3", _unit_peer("S3", "S2", 3), False, lambda r: _have(r, "S2"), lambda r, a: a in r["stages"]["S3"]),
+    ("S4", _unit_peer("S4", "S3", 4), False, lambda r: _have(r, "S3"), lambda r, a: a in r["stages"]["S4"]),
+    ("S5", _unit_peer("S5", "S4", 5), False, lambda r: _have(r, "S4"), lambda r, a: a in r["stages"]["S5"]),
+]
+STAGE_NAMES = [p[0] for p in PIPELINE]
+
+
+def generation_done(rec) -> bool:
+    """True if every stage of this question is finished."""
+    return all(done(rec, a) for _, _, per_q, _, done in PIPELINE for a in ([None] if per_q else AGENTS))
+
+
+def run_stage(ctx, name, unit, per_question, ready, done, records, items) -> Dict[str, int]:
+    """Run one stage for every ready question (and reviewer), concurrently, saving each record as soon as one of
+    its units finishes. A failing unit is logged in rec["errors"] and stays missing, so the next invocation retries
+    it; its question is blocked from later stages until it succeeds."""
+    who = [None] if per_question else AGENTS
+    jobs = [(rec, a, item) for rec, item in zip(records, items) if ready(rec) for a in who if not done(rec, a)]
+    stats = {"run": 0, "error": 0, "blocked": sum(1 for rec in records if not ready(rec))}
+    if not jobs:
+        return stats
+    with ThreadPoolExecutor(max_workers=ctx.args.concurrency) as pool:
+        futs = {pool.submit(unit, ctx, rec, a, item): (rec, a) for rec, a, item in jobs}
+        for i, fut in enumerate(as_completed(futs), 1):
+            rec, a = futs[fut]
+            try:
+                for path, value in fut.result():
+                    set_path(rec, path, value)
+                stats["run"] += 1
+            except Exception as e:   # keep going; the unit is retried on the next invocation
+                stats["error"] += 1
+                rec["errors"].append({"stage": name, "agent": a, "error": str(e)[:500], "time": time.time()})
+            save(ctx.args.out_dir, rec)
+            if i % 100 == 0 or i == len(futs):
+                print(f"  [{name}] {i}/{len(futs)} done, errors={stats['error']}", flush=True)
+    return stats
+
+
+# --------------------------------------------------------------------------- scoring (the gold answer is used only here)
+
+def _correct(ctx, rec, item, state: Dict, key: tuple) -> None:
+    """Score one state in place: GSM8K / CommonsenseQA: run-time answer == gold; CS1QA: the judge's verdict."""
+    if state.get("answer") is None:
+        state["correct"], state["score_source"] = False, "no_answer"
+    elif ctx.task.SCORING == "exact":
+        state["correct"], state["score_source"] = state["answer"] == rec["gold"], "exact"
+    else:
+        if "judge" not in state:
+            s, u = ctx.P.judge_score(item, state["answer"])
+            out = call(ctx, rec, "judge", "score", "_".join(map(str, key)), s, u, JUDGE_LABEL_GEN)
+            state["judge"] = {"raw": out["text"], "finish_reason": out.get("finish_reason"),
+                              "verdict": PA.parse_verdict(out["text"], out.get("finish_reason"))}
+        v = state["judge"]["verdict"]
+        state["correct"], state["score_source"] = v is True, ("judge" if v is not None else "judge_no_label")
+
+
+def score_record(ctx, rec, item) -> None:
+    """Every reviewer state of R0-R5."""
+    for stage in STAGES:
+        for agent, st in rec["stages"][stage].items():
+            _correct(ctx, rec, item, st, (stage, agent))
+
+
+def score_all(ctx, records, items) -> int:
+    """Score every finished record; returns the number of complete records."""
+    if ctx.task.SCORING == "judge" and "judge" not in ctx.clients:
+        print("[score] skipped: this benchmark is scored by the judge, and no judge endpoint was given")
+        return 0
+    by_id = {it["id"]: it for it in items}
+
+    def work(rec):
+        """Score one record and save it."""
+        try:
+            if generation_done(rec):
+                score_record(ctx, rec, by_id[rec["qid"]])
+                rec["complete"] = True
+        except Exception as e:   # this record stays incomplete; it is retried on the next invocation
+            rec["complete"] = False
+            rec["errors"].append({"stage": "score", "agent": None, "error": str(e)[:500], "time": time.time()})
+        save(ctx.args.out_dir, rec)
+
+    with ThreadPoolExecutor(max_workers=ctx.args.concurrency) as pool:
+        list(pool.map(work, records))
+    return sum(1 for r in records if r.get("complete"))
+
+
+# --------------------------------------------------------------------------- main
+
+def sha256(path: Path) -> str:
+    """sha256 of a file."""
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+S0_SCORE_FIELDS = ("correct", "score_source")
+
+
+def reuse_s0(ctx, records: List[Dict], src: Path) -> int:
+    """--reuse-s0 <MMAD-ToM run folder of the same benchmark>: copy the three reviewers' Phase 0 (S0) states instead
+    of generating them. S0 is the same call in every debate condition (the single-agent prompt, no system prompt, the same seed
+    and decoding), so the conditions start from identical R0 answers. Refused unless the source run used the same data file
+    (sha256), seed and task, and each source record has the same index, question and gold answer and all three S0 states.
+    Every selected question must be found (no silent mix of copied and new S0). The scoring fields are dropped and
+    recomputed in this run; a CS1QA judge verdict is kept (the same judge call on the same answer).
+    Returns the number of records filled now (records that already have S0, e.g. on resume, are left as they are)."""
+    cfg_path = src / "run_config.json"
+    if not cfg_path.exists():
+        raise SystemExit(f"--reuse-s0 {src}: no run_config.json (not a run folder)")
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    want = {"data_sha256": sha256(ctx.args.data), "seed": ctx.args.seed, "task": ctx.task.NAME}
+    bad = {k: (cfg.get(k), v) for k, v in want.items() if cfg.get(k) != v}
+    if bad:
+        raise SystemExit(f"--reuse-s0 {src}: the source run differs in {bad}")
+    todo = [r for r in records if not _have(r, "S0")]
+    found, missing = [], []
+    for rec in todo:
+        p = record_path(src, rec["qid"])
+        old = json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
+        if (old is None or (old.get("index"), old.get("question"), old.get("gold")) != (rec["index"], rec["question"], rec["gold"])
+                or not all(a in old["stages"].get("S0", {}) for a in AGENTS)):
+            missing.append(rec["qid"])
+        else:
+            found.append((rec, old))
+    if missing:
+        raise SystemExit(f"--reuse-s0 {src}: no usable S0 for {len(missing)} of {len(todo)} question(s), e.g. {missing[:5]}")
+    for rec, old in found:
+        for a in AGENTS:
+            rec["stages"]["S0"][a] = {k: v for k, v in old["stages"]["S0"][a].items() if k not in S0_SCORE_FIELDS}
+        rec["s0_reused_from"] = {"run_dir": str(src), "version": old.get("version")}
+        save(ctx.args.out_dir, rec)
+    return len(found)
+
+
+def make_clients(args, task, items) -> Dict[str, object]:
+    """One client per model role, from the endpoints file (or the mock)."""
+    if args.backend == "mock":
+        from mmad import mock
+        return {role: mock.MockClient(role, task, items) for role in ROLES}
+    cfg = json.loads(Path(args.endpoints).read_text())
+    key = os.getenv(args.api_key_env)
+    return {role: ChatClient(cfg[role]["base_url"], cfg[role].get("model", MODELS[role]), key, args.timeout, args.retries)
+            for role in ROLES if role in cfg}
+
+
+def main(task, argv=None) -> int:
+    """Read the options and run the steps described at the top of this file."""
+    ap = argparse.ArgumentParser(description=f"MMAD-ToM without the area chair, five rounds ({VERSION}) on {task.LABEL}. " + __doc__.split("\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--data", type=Path, default=Path(os.environ.get("MMAD_DATA_DIR", REPO / "data")) / task.DATA_FILE)
+    ap.add_argument("--out-dir", type=Path, required=True)
+    ap.add_argument("--endpoints", type=Path, help="JSON {role: {base_url[, model]}} for M, P, Q, judge")
+    ap.add_argument("--backend", choices=["api", "mock"], default="api")
+    ap.add_argument("--api-key-env", default="MODEL_API_KEY")
+    ap.add_argument("--limit", type=int)
+    ap.add_argument("--offset", type=int, default=0)
+    ap.add_argument("--ids", type=lambda x: [int(v) for v in x.split(",")], help="dataset indices, e.g. 0,1,2")
+    ap.add_argument("--expect-n", type=int, help="refuse to run unless the dataset has exactly this many items")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--concurrency", type=int, default=16)
+    ap.add_argument("--format-retries", type=int, default=1, help="S1-S5: re-sample an output without an answer")
+    ap.add_argument("--timeout", type=float, default=300)
+    ap.add_argument("--retries", type=int, default=3)
+    ap.add_argument("--stages", type=lambda x: x.split(","), default=STAGE_NAMES, help="subset of " + ",".join(STAGE_NAMES))
+    ap.add_argument("--no-score", action="store_true", help="do not score after generation")
+    ap.add_argument("--log-prompts", action="store_true")
+    ap.add_argument("--reuse-s0", type=Path, metavar="RUN_DIR",
+                    help="copy the reviewers' Phase 0 (S0) from this MMAD-ToM run folder of the same benchmark")
+    args = ap.parse_args(argv)
+    if args.backend == "api" and not args.endpoints:
+        ap.error("--endpoints is required with --backend api")
+    unknown = [s for s in args.stages if s not in STAGE_NAMES]
+    if unknown:
+        ap.error(f"unknown stages {unknown}")
+
+    all_items = task.load_items(args.data)
+    if args.expect_n is not None and len(all_items) != args.expect_n:
+        raise SystemExit(f"{args.data}: {len(all_items)} items, expected {args.expect_n}")
+    if len({it["id"] for it in all_items}) != len(all_items):
+        raise SystemExit(f"{args.data}: duplicate question ids")
+    idx = args.ids if args.ids else list(range(len(all_items)))[args.offset: args.offset + args.limit if args.limit else None]
+    items = [all_items[i] for i in idx]
+    ctx = SimpleNamespace(args=args, task=task, X=task.X, P=Prompts(task), clients=None)
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    records = [load_or_init(ctx, it) for it in items]
+    ctx.clients = make_clients(args, task, items)
+
+    files = sorted(list((CODE / "mmad").glob("*.py")) + list((CODE / task.FOLDER).glob("*.py")))
+    prompt_files = sorted(p for p in PROMPTS_DIR.rglob("*") if p.suffix in (".txt", ".json"))
+    cfg = {"task": task.NAME, "label": task.LABEL, "split": task.SPLIT, "version": VERSION, "seed": args.seed,
+           "data": str(args.data), "data_sha256": sha256(args.data), "dataset_items": len(all_items), "n_items": len(items),
+           "condition": "MMAD-ToM without the area chair, Phase 0 + 5 rounds (R1-R5 peer rounds with PeerToM)",
+           "s0_reused_from": str(args.reuse_s0) if args.reuse_s0 else None,
+           "models": MODELS, "reviewer_gen": REVIEWER_GEN, "judge_label_gen": JUDGE_LABEL_GEN,
+           "single_agent_stop": {"S0": ctx.P.s0_stop}, "scoring": task.SCORING, "format_retries": args.format_retries,
+           "code_sha256": {str(f.relative_to(CODE)): sha256(f) for f in files},
+           "prompts_sha256": {str(p.relative_to(PROMPTS_DIR)): sha256(p) for p in prompt_files}}
+    # resume guard: a resumed run must use the same code, prompts, data and settings
+    cfg_path = args.out_dir / "run_config.json"
+    history = []
+    if cfg_path.exists():
+        old = json.loads(cfg_path.read_text())
+        keys = ["task", "version", "seed", "data_sha256", "models", "reviewer_gen", "judge_label_gen", "single_agent_stop",
+                "scoring", "format_retries", "code_sha256", "prompts_sha256"]
+        diff = [k for k in keys if old.get(k) != cfg[k]]
+        if diff:
+            raise SystemExit(f"run_config differs from the existing run in {diff}; refusing to mix settings in one run")
+        history = old.get("invocations", [])
+    cfg["invocations"] = history + [{"time": time.strftime("%Y-%m-%d %H:%M:%S"), "argv": sys.argv[1:] if argv is None else argv,
+                                     "stages": args.stages, "slurm_job_id": os.environ.get("SLURM_JOB_ID")}]
+    cfg_path.write_text(json.dumps(cfg, indent=1))
+    if args.reuse_s0:
+        print(f"[reuse-s0] S0 copied from {args.reuse_s0} for {reuse_s0(ctx, records, args.reuse_s0)} question(s)", flush=True)
+
+    print(f"MMAD-ToM without the area chair {VERSION} | {task.LABEL} | {len(items)} questions | seed {args.seed} | out {args.out_dir}", flush=True)
+    for name, unit, per_q, ready, done in PIPELINE:
+        if name not in args.stages:
+            continue
+        t0 = time.time()
+        st = run_stage(ctx, name, unit, per_q, ready, done, records, items)
+        print(f"[{name}] run={st['run']} errors={st['error']} blocked={st['blocked']} ({time.time() - t0:.0f}s)", flush=True)
+        write_progress(args.out_dir, records, last=name)
+    if args.no_score:
+        return 0
+    n_done = score_all(ctx, records, items)
+    write_progress(args.out_dir, records, last="score")
+    print(f"[score] complete records: {n_done}/{len(records)}", flush=True)
+    return 0 if n_done == len(records) else 1
+
+
+def write_progress(out_dir: Path, records: List[Dict], last: str) -> None:
+    """progress.json: for every stage, how many questions have finished it; written after every stage."""
+    done = {name: sum(all(d(r, a) for a in ([None] if per_q else AGENTS)) for r in records)
+            for name, _, per_q, _, d in PIPELINE}
+    info = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "last_step": last, "questions": len(records),
+            "finished_per_stage": done, "scored": sum(1 for r in records if r.get("complete")),
+            "records_with_errors": sum(1 for r in records if r["errors"])}
+    tmp = out_dir / "progress.json.tmp"
+    tmp.write_text(json.dumps(info, indent=1))
+    tmp.replace(out_dir / "progress.json")

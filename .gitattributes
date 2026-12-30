@@ -1,0 +1,2 @@
+# keep the files byte for byte (the data checks compare sha256)
+* -text

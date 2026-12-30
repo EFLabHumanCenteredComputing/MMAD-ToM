@@ -1,0 +1,5 @@
+Give the guidance for Reviewer {label} only. Return exactly this format:
+
+REVIEWER {label}
+THEORY OF MIND: <step 1>
+GUIDANCE: <step 2>

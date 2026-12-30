@@ -1,0 +1,4 @@
+--- Agent {label} ---
+Answer: {answer}
+Reasoning: {reasoning}
+Confidence: {confidence}

@@ -1,0 +1,14 @@
+You are the Negative debater in a debate about the answer to a question.
+
+{QUESTION_BLOCK}
+
+Debate transcript so far:
+{TRANSCRIPT}
+
+Latest message of the Affirmative debater (round {ROUND}):
+{AFF_MSG}
+
+Examine the affirmative message and point out potential issues. Disagree when warranted: if you disagree, give an alternative answer{FROM_OPTIONS} and justify it succinctly. If you agree, say so explicitly.
+
+Write a short counter-argument (or explicit agreement) in plain text. On the last line, write your answer in this form:
+ANSWER: {ANSWER_FORMAT}

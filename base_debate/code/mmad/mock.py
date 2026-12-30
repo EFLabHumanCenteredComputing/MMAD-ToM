@@ -1,0 +1,102 @@
+"""Offline stand-in for the model servers (--backend mock, and the tests).
+
+It answers every prompt of the base debate (no area chair, no Theory of Mind) in the right format with
+scripted behaviour, so every code path runs: a reviewer whose S0 has no answer, peer conformity, a peer-round output
+without FINAL (format retry), an S0 output that goes on to repeat the prompt. Like vLLM, the mock ends an output
+at the first stop string and returns it as stop_reason. Its numbers mean nothing about real models.
+"""
+
+import hashlib
+import json
+import re
+
+
+def _h(*parts) -> int:
+    """Deterministic number from the given parts; it selects the scripted behaviour."""
+    return int(hashlib.sha256("|".join(map(str, parts)).encode()).hexdigest()[:8], 16)
+
+
+class MockClient:
+    """Scripted stand-in for one model role, with the same interface as ChatClient."""
+    def __init__(self, role, task, items):
+        self.role, self.task, self.items = role, task, items
+
+    # ------------------------------------------------------------------ helpers
+    def _item(self, text):
+        """The question a prompt is about."""
+        qid = re.search(r"Question ID: (\S+)", text)
+        if qid:
+            return next(it for it in self.items if it["id"] == qid.group(1))
+        return next(it for it in self.items if it["s0_fields"]["question"].strip() in text)
+
+    def _wrong(self, gold, k, it=None):
+        """A wrong answer for this question."""
+        if self.task.NAME in ("csqa", "mmlupro"):
+            letters = (it or {}).get("letters", "ABCDE")
+            return letters[(letters.index(gold) + 1 + k % 3) % len(letters)] if gold in letters else letters[0]
+        if self.task.NAME == "cs1qa":
+            return f"It returns {k} because the loop body never runs."
+        return str(int(float(gold)) + k) if gold.lstrip("-").replace(".", "").isdigit() else gold + "1"
+
+    @staticmethod
+    def _final(ans, conf):
+        """A FINAL line in the format the prompts ask for."""
+        return 'FINAL: {"answer": ' + json.dumps(ans) + f', "confidence": {conf}}}'
+
+    def complete(self, messages, max_tokens, temperature, top_p, seed=None, extra_body=None, stop=None):
+        """Return the scripted output for a prompt, cut at the first stop string."""
+        text = messages[-1]["content"]
+        if self.role == "judge":
+            out = self._judge(text)
+        else:
+            out = self._reviewer(text, seed or 0)
+        hits = sorted((out.find(x), x) for x in (stop or []) if x in out)
+        if hits:
+            return {"text": out[:hits[0][0]], "finish_reason": "stop", "stop_reason": hits[0][1],
+                    "usage": {"completion_tokens": hits[0][0] // 4}}
+        return {"text": out, "finish_reason": "stop", "stop_reason": None, "usage": {"completion_tokens": len(out) // 4}}
+
+    # ------------------------------------------------------------------ reviewers
+    def _reviewer(self, text, seed):
+        """Scripted reviewer output."""
+        it = self._item(text)
+        gold, a, h = it["gold"], self.role, _h(it["id"], self.role)
+        if "<Confidence>" in text:                      # S0, single-agent format
+            if a == "M" and h % 5 == 0:
+                return "Reasoning: I am not sure how to set this up.\n"     # no Final answer -> no answer
+            ans = gold if (a == "Q" or (a == "P" and h % 4) or (a == "M" and h % 2)) else self._wrong(gold, 7, it)
+            out = (f"Reasoning: work it out step by step.\n\nInitial answer: {ans}\n\nReflection: checked.\n\n"
+                   f"Final answer: {ans}\n\nConfidence: {90 if a == 'M' else 80}")
+            if a == "P" and h % 3 == 0:                 # repeats the prompt after its answer
+                out += (f"\n\n<Answer Rules>\n- The Final answer must be your answer after reflection.\n\n"
+                        f"Final answer: {self._wrong(gold, 4, it)}\n\n<Confidence>\nConfidence: 50")
+            return out
+        own = re.search(r"=== Your Previous Answer ===\nAnswer: (.*)\n", text).group(1)
+        if own == "(no parsable answer)":
+            own = self._wrong(gold, 2, it)
+        if "=== Peer Agents' Answers from the Previous Round ===" in text:     # peer round (no ToM steps)
+            peers = re.findall(r"--- Agent [AB] ---\nAnswer: (.*)\n", text)
+            new = own
+            if len(peers) == 2 and peers[0] == peers[1] and peers[0] != own and peers[0] != "(no parsable answer)" and h % 2:
+                new = peers[0]                          # follows two agreeing peers
+            if a == "P" and seed % 7 == 0 and "round 1 " in text:
+                return "SOLUTION:\nI keep my answer.\n"   # no FINAL -> re-sampled
+            return f"SOLUTION:\n1. result {new}\n\n{self._final(new, 85)}"
+        raise ValueError("unknown reviewer prompt")
+
+    # ------------------------------------------------------------------ judge
+    def _judge(self, text):
+        """Scripted judge output."""
+        norm = lambda s: " ".join(s.split()).lower()
+        if "<Candidate Answer>" in text:                # CS1QA scorer
+            ref = text.split("<Reference Answer>\n", 1)[1].split("\n\n<Candidate Answer>", 1)[0]
+            cand = text.split("<Candidate Answer>\n", 1)[1].split("\n\n<Output Format>", 1)[0]
+            return "CORRECT" if norm(ref) == norm(cand) else "INCORRECT"
+        if "<Answer 1>" in text:                        # CS1QA answer match / equivalence
+            a1 = text.split("<Answer 1>\n", 1)[1].split("\n\n<Answer 2>", 1)[0]
+            a2 = text.split("<Answer 2>\n", 1)[1].split("\n\n<Output Format>", 1)[0]
+            return "EQUIVALENT" if norm(a1) == norm(a2) else "DIFFERENT"
+        gold = re.search(r"Reference final answer: (\S+)", text).group(1)    # GSM8K / CommonsenseQA audit
+        final = re.findall(r'"answer":\s*"([^"]+)"', text) or re.findall(r"Final answer: (\S+)", text)
+        ext = final[-1] if final else None
+        return json.dumps({"extracted_answer": ext, "correct": ext == gold})

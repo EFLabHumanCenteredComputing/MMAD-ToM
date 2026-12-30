@@ -1,0 +1,4 @@
+config/cluster.env
+runs/
+__pycache__/
+slurm-*.out
